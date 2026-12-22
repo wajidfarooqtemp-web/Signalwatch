@@ -943,7 +943,11 @@ def fetch_firecrawl(query):
             return []
 
         data = res.json()
-        for item in data.get("data", [])[:5]:
+        search_data = data.get("data", [])
+        if isinstance(search_data, dict):
+            search_data = search_data.get("web", [])
+
+        for item in search_data[:5]:
             title = item.get("title", "")
             url   = item.get("url", "")
             if not title:
