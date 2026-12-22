@@ -415,7 +415,21 @@ def consume_lead_allowance(token: str):
 #   created: when it was published, as a Unix timestamp (seconds since 1970)
 #            0 means we do not know the date
 
+
+import time as _time
+_reddit_cache = {}   # query -> (timestamp, results)
+
 def fetch_reddit(query):
+    """10-minute cache so one search can't hit Reddit four times."""
+    hit = _reddit_cache.get(query)
+    if hit and _time.time() - hit[0] < 600:
+        return hit[1]
+    results = _fetch_reddit_uncached(query)
+    if results:                       # never cache failures
+        _reddit_cache[query] = (_time.time(), results)
+    return results
+
+def _fetch_reddit_uncached(query):
     """
     Reddit via RSS — replaced JSON API (which 403s from Render datacenter IPs).
     Reddit's search.rss endpoint is served via CDN and not IP-blocked.
@@ -433,14 +447,16 @@ def fetch_reddit(query):
             f"&sort=relevance&t=month&limit=100"
         )
 
-        res = requests.get(
-            url,
-            timeout=15,
-            headers={
-                # Reddit still requires a descriptive User-Agent even for RSS
-                "User-Agent": "signalwatch/1.0 (brand intelligence; contact wajidfarooqtemp@gmail.com)"
-            }
-        )
+        res = None
+        for host in ("https://www.reddit.com", "https://old.reddit.com"):
+            res = requests.get(
+                url.replace("https://www.reddit.com", host),
+                timeout=15,
+                headers={"User-Agent": "signalwatch/1.0 (brand intelligence; contact wajidfarooqtemp@gmail.com)"}
+            )
+            if res.status_code == 200 and res.content:
+                break
+            print(f"Reddit RSS ({host}): status {res.status_code} {res.text[:80]!r}")
 
         if res.status_code == 429:
             print("Reddit RSS: rate limited")
@@ -910,7 +926,7 @@ def fetch_firecrawl(query):
     results = []
     try:
         res = requests.post(
-            "https://api.firecrawl.dev/v1/search",
+            "https://api.firecrawl.dev/v2/search",
             headers={
                 "Authorization": f"Bearer {FIRECRAWL_API_KEY}",
                 "Content-Type":  "application/json"
@@ -1544,6 +1560,71 @@ def strip_agent_language(text: str) -> str:
 # resets on Groq's own clock, not ours. This avoids wasted time and
 # repeated identical error logs.
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# Model names change often. Check aistudio.google.com for the current
+# Flash model and set GEMINI_MODEL on Render rather than editing code.
+GEMINI_MODEL   = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+def ai_call_gemini(prompt, max_tokens=600, label="ai_call"):
+    """
+    Primary AI provider: Google AI Studio free tier.
+    Same contract as the other ai_call_* functions: returns text or None.
+    """
+    if not GEMINI_API_KEY:
+        print(f"[{label}] Gemini skipped, no GEMINI_API_KEY set")
+        return None
+
+    if rate_limits_db.is_provider_blocked("gemini"):
+        print(f"[{label}] Gemini skipped, still in cooldown")
+        return None
+
+    try:
+        res = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "maxOutputTokens": max(max_tokens, 800),
+                    "temperature": 0.4,
+                    # Stops the model spending its token budget "thinking",
+                    # which is exactly what causes empty replies elsewhere.
+                    # If a 400 mentions thinkingConfig for your model, delete this line.
+                    "thinkingConfig": {"thinkingBudget": 0}
+                }
+            },
+            timeout=30
+        )
+
+        if res.status_code == 429:
+            # A per-day quota message means waiting 60s is pointless
+            daily = "per day" in res.text.lower() or "perday" in res.text.lower()
+            rate_limits_db.set_provider_blocked("gemini", 3600 if daily else 60)
+            print(f"[{label}] Gemini rate limited ({'daily' if daily else 'per-minute'})")
+            return None
+
+        if res.status_code != 200:
+            print(f"[{label}] Gemini status {res.status_code}: {res.text[:200]}")
+            return None
+
+        data = res.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            print(f"[{label}] Gemini returned no candidates: {str(data)[:200]}")
+            return None
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = strip_markdown("".join(p.get("text", "") for p in parts).strip())
+
+        if len(text) > 15:
+            print(f"[{label}] Got a response from Gemini")
+            return text
+        print(f"[{label}] Gemini rejected, too short ({len(text)} chars), finishReason={candidates[0].get('finishReason')}")
+        return None
+
+    except Exception as e:
+        print(f"[{label}] Gemini error: {e}")
+        return None
 def ai_call_groq(prompt, max_tokens=600, label="ai_call"):
     """
     Backup AI provider — only used when every single OpenRouter free
@@ -1571,7 +1652,10 @@ def ai_call_groq(prompt, max_tokens=600, label="ai_call"):
             json={
                 "model": "openai/gpt-oss-20b",
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tokens
+                # gpt-oss is a reasoning model. Low effort plus more room
+                # stops it using all its tokens before writing an answer.
+                "max_tokens": max(max_tokens, 1500),
+                "reasoning_effort": "low"
             },
             timeout=30
         )
@@ -1717,7 +1801,7 @@ def ai_call_mistral(prompt, max_tokens=600, label="ai_call"):
         return None
 
 
-def ai_call(prompt, max_tokens=600, allow_backup_fallback=False, label="ai_call"):
+def ai_call_openrouter(prompt, max_tokens=600, label="ai_call"):
     # label is purely for the Render logs. Every AI call in Signalwatch
     # used to print identical, unlabelled lines, which made it
     # impossible to tell whether a "429" you were looking at came from
@@ -1806,27 +1890,26 @@ def ai_call(prompt, max_tokens=600, allow_backup_fallback=False, label="ai_call"
 
     print(f"[{label}] All OpenRouter models failed")
 
-    if not allow_backup_fallback:
-        print(f"[{label}] No backup fallback enabled for this call — returning empty")
-        return None
-
-    print(f"[{label}] Trying Groq fallback")
-    groq_result = ai_call_groq(prompt, max_tokens, label=label)
-    if groq_result:
-        return groq_result
-
-    print(f"[{label}] Groq unavailable, trying Cerebras fallback")
-    cerebras_result = ai_call_cerebras(prompt, max_tokens, label=label)
-    if cerebras_result:
-        return cerebras_result
-
-    print(f"[{label}] Cerebras unavailable, trying Mistral fallback")
-    mistral_result = ai_call_mistral(prompt, max_tokens, label=label)
-    if mistral_result:
-        return mistral_result
-
-    print(f"[{label}] All AI providers exhausted for this call")
     return None
+
+def ai_call(prompt, max_tokens=600, allow_backup_fallback=False, label="ai_call"):
+    """
+    Free providers in order of reliability. OpenRouter is last because its
+    free pool is capped at roughly 50 requests a day and fails most of the time.
+    allow_backup_fallback is kept so existing callers don't break.
+    """
+    for name, fn in (
+        ("Gemini",   ai_call_gemini),
+        ("Groq",     ai_call_groq),
+        ("Mistral",  ai_call_mistral),
+        ("Cerebras", ai_call_cerebras),
+    ):
+        result = fn(prompt, max_tokens, label=label)
+        if result:
+            return result
+        print(f"[{label}] {name} gave nothing, trying next provider")
+
+    return ai_call_openrouter(prompt, max_tokens, label=label)
 
 
 # ─── SCORING AND RANKING ──────────────────────────────────────────────────────
