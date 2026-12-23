@@ -1584,22 +1584,28 @@ def ai_call_gemini(prompt, max_tokens=600, label="ai_call"):
         return None
 
     try:
-        res = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "maxOutputTokens": max(max_tokens, 800),
-                    "temperature": 0.4,
-                    # Stops the model spending its token budget "thinking",
-                    # which is exactly what causes empty replies elsewhere.
-                    # If a 400 mentions thinkingConfig for your model, delete this line.
-                    "thinkingConfig": {"thinkingBudget": 0}
-                }
-            },
-            timeout=30
-        )
+        def _send(include_thinking):
+            gen_config = {
+                "maxOutputTokens": max(max_tokens, 800),
+                "temperature": 0.4,
+            }
+            if include_thinking:
+                gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+            return requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": gen_config
+                },
+                timeout=30
+            )
+
+        res = _send(True)
+        if res.status_code == 400:
+            # Some models reject thinkingConfig. Retry once without it.
+            print(f"[{label}] Gemini 400 with thinkingConfig, retrying without it")
+            res = _send(False)
 
         if res.status_code == 429:
             # A per-day quota message means waiting 60s is pointless
