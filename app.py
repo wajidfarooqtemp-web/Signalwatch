@@ -1334,6 +1334,7 @@ def fetch_bing_news(query):
         )
 
         if res.status_code != 200:
+            print(f"Bing News raw: {res.text[:200]!r}")
             print(f"Bing News: status {res.status_code}")
             return []
 
