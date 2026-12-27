@@ -1266,6 +1266,7 @@ def fetch_google_news(query):
         if res.status_code != 200:
             print(f"Google News: status {res.status_code}")
             return []
+        print(f"Google News raw: {res.text[:300]!r}")
 
         # Parse the RSS XML
         root = ET.fromstring(res.content)
@@ -1334,9 +1335,9 @@ def fetch_bing_news(query):
         )
 
         if res.status_code != 200:
-            print(f"Bing News raw: {res.text[:200]!r}")
             print(f"Bing News: status {res.status_code}")
             return []
+        print(f"Bing News raw: {res.text[:300]!r}")
 
         root = ET.fromstring(res.content)
         cutoff = datetime.now() - timedelta(days=30)
@@ -1601,11 +1602,7 @@ def ai_call_gemini(prompt, max_tokens=600, label="ai_call"):
                 timeout=30
             )
 
-        res = _send(True)
-        if res.status_code == 400:
-            # Some models reject thinkingConfig. Retry once without it.
-            print(f"[{label}] Gemini 400 with thinkingConfig, retrying without it")
-            res = _send(False)
+        res = _send(False)
 
         if res.status_code == 429:
             # A per-day quota message means waiting 60s is pointless
@@ -2714,6 +2711,7 @@ Return only raw JSON. No markdown. No backticks. No code fences."""
     # We do not retry infinitely, once is enough.
     # If the retry also comes up short, we accept what we have and move on.
     # Empty is honest. A fake action destroys trust.
+    print(f"generate_insight check: briefing={bool(briefing)} action={bool(action)} questions={len(questions)}")
     if not action or not briefing or len(questions) < 3:
         print("generate_insight: retrying with simpler prompt")
 
